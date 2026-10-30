@@ -71,8 +71,9 @@ def run_batch(
                 flash_attn=None,
                 runtime_label=None,
             )
-            run_helpers.reject_unsupported_vllm_command(
+            run_helpers.require_runtime_capability(
                 resolved,
+                capability="run_batch",
                 command="run-batch",
             )
 

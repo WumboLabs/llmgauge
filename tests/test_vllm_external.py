@@ -26,6 +26,7 @@ from llmgauge.runners.vllm_external import (
     ordered_unique_fingerprints,
     parse_bounded_server_string,
     run_chat_completion,
+    run_chat_completion_messages,
 )
 
 
@@ -319,6 +320,49 @@ def test_successful_chat_completion(vllm_server) -> None:
     assert result.system_fingerprint == "vllm-0.25.1-testfp"
     assert result.system_fingerprint_status == "present"
     assert result.request_evidence["system_fingerprint"] == "vllm-0.25.1-testfp"
+
+
+def test_ordered_messages_completion_preserves_roles(vllm_server) -> None:
+    url, state = vllm_server
+    messages = [
+        {"role": "user", "content": "initial ask"},
+        {"role": "assistant", "content": "first answer"},
+        {
+            "role": "user",
+            "content": "[SUPPLIED INERT FEEDBACK feedback-1]\nmissed constraint",
+        },
+    ]
+    result = run_chat_completion_messages(_config(url), messages=messages)
+    assert result.success is True
+    body = json.loads(state["last_request_body"].decode())
+    assert body["stream"] is False
+    assert body["messages"] == messages
+    evidence = result.request_evidence
+    assert evidence["input_form"] == "ordered_chat_messages"
+    assert evidence["request_messages"] == messages
+    assert evidence["system_text"] is None
+    assert evidence["user_text"] is None
+    assert "ordered messages" in evidence["combined_prompt_artifact_note"]
+
+
+def test_ordered_messages_rejects_invalid_shapes(vllm_server) -> None:
+    url, state = vllm_server
+    invalid: list[object] = [
+        [],
+        [{"role": "feedback", "content": "x"}],
+        [{"role": "user", "content": ""}],
+        [{"role": "user"}],
+        "not-a-list",
+    ]
+    for messages in invalid:
+        result = run_chat_completion_messages(
+            _config(url),
+            messages=messages,  # type: ignore[arg-type]
+        )
+        assert result.success is False
+        assert result.failure_class == "unsupported_capability"
+    # Nothing invalid was ever transmitted to the server.
+    assert "last_request_body" not in state
 
 
 def test_system_fingerprint_absent(vllm_server) -> None:

@@ -1146,14 +1146,29 @@ def build_compare_report(results: list[dict[str, Any]]) -> str:
             "",
             "## Runtime",
             "",
-            "| Run | Backend | Context | Max tokens | Temp | Top-p | Batch | UBatch | GPU layers | Flash attention | Runtime label |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|",
         ]
     )
 
-    for result in results:
+    llama_results = [
+        result
+        for result in results
+        if (result.get("runtime") or {}).get("backend") != "vllm"
+    ]
+    vllm_results = [
+        result
+        for result in results
+        if (result.get("runtime") or {}).get("backend") == "vllm"
+    ]
+
+    llama_header = (
+        "| Run | Backend | Context | Max tokens | Temp | Top-p | Batch | "
+        "UBatch | GPU layers | Flash attention | Runtime label |"
+    )
+    llama_separator = "|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|"
+
+    def llama_row(result: dict[str, Any]) -> str:
         runtime = result.get("runtime", {})
-        lines.append(
+        return (
             "| "
             f"{_result_label(result)} | "
             f"{runtime.get('backend')} | "
@@ -1166,6 +1181,58 @@ def build_compare_report(results: list[dict[str, Any]]) -> str:
             f"{runtime.get('gpu_layers')} | "
             f"{runtime.get('flash_attn', 'unknown')} | "
             f"{runtime.get('runtime_label') or 'unknown'} |"
+        )
+
+    if not vllm_results:
+        # llama-only comparisons keep their historical rendering exactly.
+        lines.extend([llama_header, llama_separator])
+        for result in results:
+            lines.append(llama_row(result))
+    else:
+        # Adapter-aware rendering: llama-formatted columns (batch/ubatch/
+        # GPU layers/flash-attn) are direct-process settings and are not
+        # presented as common fields for server runtimes.
+        if llama_results:
+            lines.extend(["### llama.cpp", "", llama_header, llama_separator])
+            for result in llama_results:
+                lines.append(llama_row(result))
+            lines.append("")
+        lines.extend(
+            [
+                "### vLLM",
+                "",
+                "| Run | Backend | Lifecycle | Context | Max tokens | Temp | "
+                "Top-p | Served model (requested/observed) | vLLM version | "
+                "Streaming | Runtime label |",
+                "|---|---|---|---:|---:|---:|---:|---|---|---|---|",
+            ]
+        )
+        for result in vllm_results:
+            runtime = result.get("runtime", {})
+            provenance = runtime.get("backend_provenance") or {}
+            lines.append(
+                "| "
+                f"{_result_label(result)} | "
+                f"{runtime.get('backend')} | "
+                f"{runtime.get('lifecycle_ownership') or 'unknown'} | "
+                f"{runtime.get('ctx_size')} | "
+                f"{runtime.get('max_tokens')} | "
+                f"{runtime.get('temperature')} | "
+                f"{runtime.get('top_p')} | "
+                f"{runtime.get('requested_served_model')} / "
+                f"{runtime.get('observed_served_model')} | "
+                f"{provenance.get('vllm_version') or 'unknown'} | "
+                f"{runtime.get('streaming')} | "
+                f"{runtime.get('runtime_label') or 'unknown'} |"
+            )
+        lines.extend(
+            [
+                "",
+                "vLLM rows report server-native fields. Generation and "
+                "prompt-eval throughput stay null in Performance Signals: "
+                "server end-to-end completion throughput is recorded per "
+                "request in request evidence and is not decode-equivalent.",
+            ]
         )
 
     lines.extend(

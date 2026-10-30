@@ -27,6 +27,7 @@ from llmgauge.core.multi_turn import (
     Transcript,
     TranscriptDefinitionError,
     build_result_transcript_reference,
+    chat_messages_from_visible,
     execute_native_conversation,
     load_multi_turn_task,
     load_transcript,
@@ -95,7 +96,11 @@ def _invoke_from(values: list[ModelInvocationResult]):
     iterator: Iterator[ModelInvocationResult] = iter(values)
     prompts: list[str] = []
 
-    def invoke(prompt: str, timeout: float) -> ModelInvocationResult:
+    def invoke(
+        prompt: str,
+        timeout: float,
+        messages: list[dict[str, str]],
+    ) -> ModelInvocationResult:
         assert timeout == 10
         prompts.append(prompt)
         return next(iterator)
@@ -1225,11 +1230,11 @@ def test_reports_distinguish_unreached_and_supplied_unconsumed_feedback(
     assert validate_result_dir(unconsumed_dir) == []
 
 
-def test_vllm_path_receives_equivalent_order_without_lifecycle_changes(
+def test_vllm_path_preserves_ordered_roles_without_lifecycle_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     task_path = _write_task(tmp_path / "vllm-task.json")
-    prompts: list[str] = []
+    message_lists: list[list[dict[str, str]]] = []
     responses = iter(["first response", "corrected response"])
     readiness = VllmReadinessResult(
         success=True,
@@ -1244,9 +1249,8 @@ def test_vllm_path_receives_equivalent_order_without_lifecycle_changes(
         run_helpers, "check_readiness_and_model", lambda config: readiness
     )
 
-    def fake_chat(config, *, prompt, system_prompt=None):
-        assert system_prompt is None
-        prompts.append(prompt)
+    def fake_chat(config, *, messages):
+        message_lists.append(messages)
         text = next(responses)
         return VllmRequestResult(
             success=True,
@@ -1260,7 +1264,7 @@ def test_vllm_path_receives_equivalent_order_without_lifecycle_changes(
             },
         )
 
-    monkeypatch.setattr(run_helpers, "run_chat_completion", fake_chat)
+    monkeypatch.setattr(run_helpers, "run_chat_completion_messages", fake_chat)
     result_dir = tmp_path / "vllm-result"
     result = run_helpers.execute_run(
         suite=Path("agent-backend-v1"),
@@ -1273,8 +1277,16 @@ def test_vllm_path_receives_equivalent_order_without_lifecycle_changes(
         conversation_id="conversation-vllm",
     )
 
-    assert len(prompts) == 2
-    assert "feedback-1" in prompts[1]
+    assert len(message_lists) == 2
+    assert [m["role"] for m in message_lists[0]] == ["user"]
+    # Turn two carries the ordered conversation: the assistant answer keeps
+    # the assistant role, and supplied feedback arrives as marked inert user
+    # text — never re-rolled into the assistant role.
+    assert [m["role"] for m in message_lists[1]] == ["user", "assistant", "user"]
+    assert message_lists[1][1]["content"] == "first response"
+    assert message_lists[1][2]["content"].startswith(
+        "[SUPPLIED INERT FEEDBACK feedback-1]"
+    )
     assert result["runtime"]["lifecycle_ownership"] == "external_operator"
     assert result["runtime"]["runtime_command_captured"] is False
     assert validate_result_dir(result_dir) == []
@@ -1427,3 +1439,22 @@ def test_conflicting_or_incomplete_conversation_selectors_fail_closed(
     assert "requires exact --only selection" in conflicting_output
     assert "--profile" in conflicting_output
     assert "--include" in conflicting_output
+
+
+def test_chat_messages_projection_preserves_roles_and_marks_feedback() -> None:
+    projected = chat_messages_from_visible(
+        [
+            {"role": "user", "content": "initial ask"},
+            {"role": "assistant", "content": "first answer"},
+            {
+                "role": "feedback",
+                "feedback_id": "feedback-9",
+                "content": "inert note",
+            },
+        ]
+    )
+    assert [m["role"] for m in projected] == ["user", "assistant", "user"]
+    assert projected[1]["content"] == "first answer"
+    assert projected[2]["content"] == "[SUPPLIED INERT FEEDBACK feedback-9]\ninert note"
+    with pytest.raises(TranscriptDefinitionError):
+        chat_messages_from_visible([{"role": "tool", "content": "x"}])

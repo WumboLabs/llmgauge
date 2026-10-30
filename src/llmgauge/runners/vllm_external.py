@@ -627,7 +627,71 @@ def run_chat_completion(
             request_transmitted=False,
             lifecycle_ownership=config.lifecycle_ownership,
         )
+    messages: list[dict[str, str]] = []
+    system_text: str | None = None
+    if isinstance(system_prompt, str) and system_prompt:
+        system_text = system_prompt
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": prompt})
+    return _post_chat_messages(
+        config,
+        messages,
+        input_form="chat_messages",
+        system_text=system_text,
+        user_text=prompt,
+    )
 
+
+def run_chat_completion_messages(
+    config: VllmExternalConfig,
+    *,
+    messages: list[dict[str, str]],
+) -> VllmRequestResult:
+    """One non-streaming chat-completions request carrying an ordered message list.
+
+    The multi-turn engine's visible-message projection arrives with roles
+    already resolved (supplied feedback delivered as marked inert user
+    text). The transport validates the bounded shape and never reorders,
+    merges, or re-roles the list.
+    """
+    if not isinstance(messages, list) or not messages:
+        return _error_result(
+            failure_class="unsupported_capability",
+            detail="empty_messages",
+            request_transmitted=False,
+            lifecycle_ownership=config.lifecycle_ownership,
+        )
+    for message in messages:
+        if (
+            not isinstance(message, dict)
+            or message.get("role") not in ("system", "user", "assistant")
+            or not isinstance(message.get("content"), str)
+            or not message["content"]
+        ):
+            return _error_result(
+                failure_class="unsupported_capability",
+                detail="invalid_message_entry",
+                request_transmitted=False,
+                lifecycle_ownership=config.lifecycle_ownership,
+            )
+    return _post_chat_messages(
+        config,
+        [dict(message) for message in messages],
+        input_form="ordered_chat_messages",
+        system_text=None,
+        user_text=None,
+    )
+
+
+def _post_chat_messages(
+    config: VllmExternalConfig,
+    messages: list[dict[str, str]],
+    *,
+    input_form: str,
+    system_text: str | None,
+    user_text: str | None,
+) -> VllmRequestResult:
+    """Shared chat-completions POST, response validation, and evidence build."""
     started = time.monotonic()
     try:
         endpoint = validate_vllm_endpoint(config.endpoint_url)
@@ -653,11 +717,6 @@ def run_chat_completion(
     # request_wall_time). Serialization, transport, server work, response
     # transfer, and validation all fall inside the window.
     transmit_start = time.monotonic()
-
-    messages: list[dict[str, str]] = []
-    if isinstance(system_prompt, str) and system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    messages.append({"role": "user", "content": prompt})
 
     request_body = {
         "model": config.served_model,
@@ -765,20 +824,21 @@ def run_chat_completion(
         e2e_tps = float(completion_tokens) / wall
 
     incomplete_usage = not usage_complete
-    system_text = (
-        system_prompt if isinstance(system_prompt, str) and system_prompt else None
-    )
     evidence: dict[str, Any] = {
         "schema_version": VLLM_REQUEST_EVIDENCE_SCHEMA,
         "lifecycle_ownership": config.lifecycle_ownership,
         "streaming": False,
-        "input_form": "chat_messages",
+        "input_form": input_form,
         "system_text": system_text,
-        "user_text": prompt,
+        "user_text": user_text,
         "request_messages": list(messages),
         "combined_prompt_artifact_note": (
             "raw/*.prompt.md is a human-readable SYSTEM/USER combined form for "
             "compatibility; it is not claimed identical to request_messages"
+            if input_form == "chat_messages"
+            else "raw/*.prompt.md is a human-readable flattened rendering of the "
+            "ordered messages for compatibility; the transmitted request "
+            "preserved role-labeled messages in request_messages"
         ),
         "requested_served_model": config.served_model,
         "observed_served_model": observed_model or config.served_model,

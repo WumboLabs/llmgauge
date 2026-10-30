@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import typer
 from rich.table import Table
@@ -64,6 +64,7 @@ from llmgauge.core.multi_turn import (
     ModelInvocationResult,
     TranscriptDefinitionError,
     build_result_transcript_reference,
+    chat_messages_from_visible,
     execute_native_conversation,
     load_multi_turn_task,
 )
@@ -75,6 +76,10 @@ from llmgauge.core.output_cleaning import clean_llama_output
 from llmgauge.core.output_paths import build_auto_output_dir
 from llmgauge.core.reports import build_markdown_report
 from llmgauge.core.run_fingerprint import attach_run_fingerprint
+from llmgauge.core.runtime_capabilities import (
+    CAPABILITY_DEFERRAL_REASONS,
+    runtime_capabilities,
+)
 from llmgauge.core.runtime_command import (
     RUNTIME_COMMAND_FILENAME,
     build_runtime_command_document,
@@ -105,6 +110,7 @@ from llmgauge.runners.vllm_external import (
     check_readiness_and_model,
     format_failure_log,
     run_chat_completion,
+    run_chat_completion_messages,
     run_chat_completion_stream,
     streaming_ttft_version_admitted,
 )
@@ -458,20 +464,67 @@ def _normalize_backend(value: Any) -> str:
     raise typer.BadParameter("backend must be one of: llama.cpp, vllm")
 
 
-def reject_unsupported_vllm_command(
+def require_runtime_capability(
     resolved: dict[str, Any],
     *,
+    capability: str,
     command: str,
 ) -> None:
-    """Fail closed: backend=vllm is supported only by the normal run command."""
-    if (resolved.get("backend") or "llama.cpp") != "vllm":
+    """Fail closed when the resolved backend lacks a workflow capability.
+
+    Replaces the former blanket vLLM rejection with the closed capability
+    query from docs/FIRST_CLASS_RUNTIME_ARCHITECTURE.md §7.3. Deferred
+    capabilities carry their accepted DEFERRED_WITH_REASON statement.
+    """
+    backend = str(resolved.get("backend") or "llama.cpp")
+    if getattr(runtime_capabilities(backend), capability):
         return
+    reason = CAPABILITY_DEFERRAL_REASONS.get((backend, capability))
+    if reason is not None:
+        raise typer.BadParameter(f"{command}: {reason}")
     raise typer.BadParameter(
-        f"{command} does not support backend=vllm in this slice. "
-        "Use `llmgauge run` with --backend vllm (or a vLLM profile) for the "
-        "externally managed server adapter. Batch, ladder, and fit-ladder "
-        "vLLM execution is not implemented."
+        f"{command} does not support backend={backend}: the "
+        f"{capability} capability is not implemented for this runtime."
     )
+
+
+def validate_vllm_ladder_contexts(
+    resolved: dict[str, Any],
+    *,
+    contexts: list[int],
+) -> None:
+    """Fail closed before a vLLM context ladder can run any rung.
+
+    External mode cannot reconfigure an operator-owned server's context, so
+    the ladder fails closed with the capability statement instead of
+    recording a context the server never established. Managed mode launches
+    one owned server per rung with ``--max-model-len`` set to the rung; a
+    profile-pinned ``vllm_max_model_len`` that conflicts with any rung fails
+    closed rather than silently running a different context.
+    """
+    if str(resolved.get("backend") or "llama.cpp") != "vllm":
+        return
+    if resolved.get("vllm_managed") is not True:
+        raise typer.BadParameter(
+            "run-ladder: "
+            + CAPABILITY_DEFERRAL_REASONS[("vllm", "context_ladder_external")]
+        )
+    pinned = resolved["vllm_launch"].get("max_model_len")
+    if pinned is not None and any(int(pinned) != int(ctx) for ctx in contexts):
+        raise typer.BadParameter(
+            "run-ladder: "
+            + CAPABILITY_DEFERRAL_REASONS[("vllm", "context_ladder_managed_mismatch")]
+        )
+
+
+def apply_vllm_ladder_context(resolved: dict[str, Any], *, ctx_size: int) -> None:
+    """Set the managed rung launch context for one ladder rung."""
+    if str(resolved.get("backend") or "llama.cpp") != "vllm":
+        return
+    validate_vllm_ladder_contexts(resolved, contexts=[ctx_size])
+    launch = resolved["vllm_launch"]
+    if launch.get("max_model_len") is None:
+        launch["max_model_len"] = int(ctx_size)
 
 
 def _optional_positive_float(value: Any, *, field_name: str) -> float | None:
@@ -1771,18 +1824,66 @@ def execute_multi_turn_run(
     conversation_id: str | None,
     max_turns: int | None,
 ) -> dict[str, Any]:
-    if str(resolved.get("backend") or "llama.cpp") == "vllm" and resolved.get(
-        "vllm_managed"
+    require_runtime_capability(
+        resolved,
+        capability="multi_turn",
+        command="multi-turn run",
+    )
+    if (
+        str(resolved.get("backend") or "llama.cpp") == "vllm"
+        and resolved.get("vllm_managed") is True
     ):
-        # Fail closed: the M4 managed lifecycle is wired for single-prompt
-        # runs only. Multi-turn workflow parity for managed servers is
-        # deferred; external mode keeps its existing multi-turn support.
-        raise typer.Exit(
-            "managed-local vLLM mode (--vllm-managed) does not support "
-            "multi-turn conversation runs in this milestone. Use the default "
-            "external mode for multi-turn runs against an operator-managed "
-            "server."
+        # M5: managed-local multi-turn shares the single-prompt owned-server
+        # lifecycle; the server is shut down even when the conversation body
+        # raises, and the startup evidence artifact carries the terminal
+        # shutdown record.
+        return _run_with_managed_vllm_server(
+            resolved,
+            out,
+            lambda server, startup_result: _execute_multi_turn_run_body(
+                suite=suite,
+                only=only,
+                include=include,
+                profile=profile,
+                resolved=resolved,
+                out=out,
+                fail_on_failed_prompts=fail_on_failed_prompts,
+                conversation_task=conversation_task,
+                conversation_id=conversation_id,
+                max_turns=max_turns,
+                server=server,
+                startup_result=startup_result,
+            ),
         )
+    return _execute_multi_turn_run_body(
+        suite=suite,
+        only=only,
+        include=include,
+        profile=profile,
+        resolved=resolved,
+        out=out,
+        fail_on_failed_prompts=fail_on_failed_prompts,
+        conversation_task=conversation_task,
+        conversation_id=conversation_id,
+        max_turns=max_turns,
+    )
+
+
+def _execute_multi_turn_run_body(
+    *,
+    suite: Path,
+    only: str | None,
+    include: str,
+    profile: str | None,
+    resolved: dict[str, Any],
+    out: Path,
+    fail_on_failed_prompts: bool,
+    conversation_task: Path,
+    conversation_id: str | None,
+    max_turns: int | None,
+    server: VllmManagedServer | None = None,
+    startup_result: VllmStartupResult | None = None,
+) -> dict[str, Any]:
     (
         resolved_suite,
         loaded_suite,
@@ -1801,6 +1902,10 @@ def execute_multi_turn_run(
     prepare_result_dir(out)
     timestamp = datetime.now(UTC).replace(microsecond=0).isoformat()
     backend = str(resolved.get("backend") or "llama.cpp")
+    managed = server is not None
+    lifecycle_ownership = (
+        LIFECYCLE_OWNERSHIP_MANAGED if managed else "external_operator"
+    )
     runtime_command_path: Path | None = None
     runtime_evidence_path: Path | None = None
     invocation_results: list[Any] = []
@@ -1818,11 +1923,32 @@ def execute_multi_turn_run(
             request_timeout=float(resolved["request_timeout"]),
             max_response_bytes=int(resolved["max_response_bytes"]),
             ctx_size=int(resolved["ctx"]),
+            lifecycle_ownership=lifecycle_ownership,
         )
-        readiness = check_readiness_and_model(vllm_config)
+        if server is not None:
+            # Startup-scope readiness already polled /v1/models and /version
+            # while the owned process was alive; a startup failure before the
+            # first poll becomes a deterministic readiness failure, never a
+            # conversation request against a dead server.
+            assert startup_result is not None
+            readiness = startup_result.readiness or VllmReadinessResult(
+                success=False,
+                endpoint_identity=build_endpoint_identity(
+                    str(resolved["vllm_endpoint"])
+                ),
+                failure_class=startup_result.failure_class or "startup_failure",
+                failure_detail=startup_result.failure_detail
+                or "managed_startup_failed",
+            )
+        else:
+            readiness = check_readiness_and_model(vllm_config)
         endpoint_identity = readiness.endpoint_identity or {}
 
-        def invoke(prompt: str, timeout_seconds: float) -> ModelInvocationResult:
+        def invoke(
+            prompt: str,
+            timeout_seconds: float,
+            messages: list[dict[str, str]],
+        ) -> ModelInvocationResult:
             if not readiness.success:
                 return ModelInvocationResult(
                     stdout="",
@@ -1841,10 +1967,13 @@ def execute_multi_turn_run(
                 max_response_bytes=vllm_config.max_response_bytes,
                 ctx_size=vllm_config.ctx_size,
             )
-            request_result = run_chat_completion(
+            # Role-preserving delivery: the engine's visible messages keep
+            # their roles; supplied feedback arrives as marked inert user
+            # text. The flattened `prompt` rendering stays only as the
+            # human-readable source artifact, never as the wire form.
+            request_result = run_chat_completion_messages(
                 bounded_config,
-                prompt=prompt,
-                system_prompt=None,
+                messages=chat_messages_from_visible(messages),
             )
             invocation_results.append(request_result)
             return ModelInvocationResult(
@@ -1893,7 +2022,11 @@ def execute_multi_turn_run(
         runtime_command_path = out / RUNTIME_COMMAND_FILENAME
         write_json(runtime_command_path, runtime_command_document)
 
-        def invoke(prompt: str, timeout_seconds: float) -> ModelInvocationResult:
+        def invoke(
+            prompt: str,
+            timeout_seconds: float,
+            messages: list[dict[str, str]],
+        ) -> ModelInvocationResult:
             run_result = run_llama_cpp(
                 llama_config,
                 prompt,
@@ -1947,7 +2080,7 @@ def execute_multi_turn_run(
                     request_result.request_evidence
                     or {
                         "schema_version": "llmgauge.vllm_request_evidence.v0",
-                        "lifecycle_ownership": "external_operator",
+                        "lifecycle_ownership": lifecycle_ownership,
                         "failure_class": request_result.failure_class,
                         "failure_detail": request_result.failure_detail,
                         "endpoint_identity": request_result.endpoint_identity,
@@ -1968,6 +2101,12 @@ def execute_multi_turn_run(
                     "public_fingerprint"
                 ),
                 observed_vllm_version=observed_vllm_version,
+                lifecycle_ownership=lifecycle_ownership,
+                binding_provenance_class=(
+                    BINDING_CLASS_LLMGAUGE_OBSERVED
+                    if managed
+                    else BINDING_CLASS_OPERATOR_DECLARED
+                ),
             )
         else:
             model_provenance = {
@@ -1987,7 +2126,7 @@ def execute_multi_turn_run(
             }
         backend_provenance = {
             "backend_name": "vllm",
-            "lifecycle_ownership": "external_operator",
+            "lifecycle_ownership": lifecycle_ownership,
             "endpoint_identity": endpoint_identity,
             "requested_served_model": resolved["served_model"],
             "observed_served_model": readiness.observed_model,
@@ -2015,7 +2154,7 @@ def execute_multi_turn_run(
             )
         runtime: dict[str, Any] = {
             "backend": "vllm",
-            "lifecycle_ownership": "external_operator",
+            "lifecycle_ownership": lifecycle_ownership,
             "endpoint_identity": endpoint_identity,
             "requested_served_model": resolved["served_model"],
             "observed_served_model": readiness.observed_model,
@@ -2053,6 +2192,22 @@ def execute_multi_turn_run(
             runtime["profile"] = mt_profile_evidence
         if checkpoint_binding is not None:
             runtime["checkpoint_binding"] = checkpoint_binding
+        if managed:
+            # Additive managed-lifecycle keys; external multi-turn result
+            # shapes stay byte-identical. The startup evidence artifact is
+            # written by the lifecycle wrapper after the owned server
+            # reaches terminal state, so it carries the shutdown record.
+            runtime["vllm_startup_evidence_captured"] = True
+            runtime["vllm_startup_evidence_path"] = VLLM_STARTUP_EVIDENCE_FILENAME
+            runtime["run_fingerprint_eligibility"] = {
+                "eligible": False,
+                "reason": (
+                    "run fingerprint payload v7 represents the external-operator "
+                    "server lifecycle only; managed-lifecycle fingerprint identity "
+                    "requires a human decision on a new payload version (M4 keeps "
+                    "the v7/v8 gates unchanged)"
+                ),
+            }
         metrics = (
             build_vllm_metrics(selected_runtime_result)
             if isinstance(selected_runtime_result, VllmRequestResult)
@@ -2680,38 +2835,19 @@ def execute_run(
     )
 
 
-def execute_vllm_run(
-    *,
-    suite: Path,
-    only: str | None,
-    include: str,
-    profile: str | None = None,
+def _run_with_managed_vllm_server(
     resolved: dict[str, Any],
     out: Path,
-    fail_on_failed_prompts: bool,
-) -> dict[str, Any]:
-    """Execute prompts against a vLLM server.
+    body: Callable[[VllmManagedServer, VllmStartupResult], Any],
+) -> Any:
+    """Own one managed-local vLLM server lifecycle around a run body.
 
-    External mode (the default) talks to an operator-managed server exactly
-    as before. Managed-local mode (M4) launches an operator-installed vLLM
-    server against the profile's checkpoint root, runs the prompts against
-    it, and always shuts the owned process down afterwards — including the
-    startup-failure and prompt-loop-exception paths. The startup evidence
-    artifact is written after the server reaches terminal state so it
-    carries the terminal shutdown record.
+    Shared by single-prompt and multi-turn runs: launch the owned server,
+    run the body against it, and always shut the process down afterwards —
+    including the startup-failure and body-exception paths. The startup
+    evidence artifact is written after the server reaches terminal state so
+    it carries the terminal shutdown record.
     """
-
-    if resolved.get("vllm_managed") is not True:
-        return _execute_vllm_run_body(
-            suite=suite,
-            only=only,
-            include=include,
-            profile=profile,
-            resolved=resolved,
-            out=out,
-            fail_on_failed_prompts=fail_on_failed_prompts,
-        )
-
     launch = resolved["vllm_launch"]
     launch_config = VllmManagedLaunchConfig(
         executable=str(launch["executable"]),
@@ -2775,17 +2911,7 @@ def execute_vllm_run(
         )
 
     try:
-        return _execute_vllm_run_body(
-            suite=suite,
-            only=only,
-            include=include,
-            profile=profile,
-            resolved=resolved,
-            out=out,
-            fail_on_failed_prompts=fail_on_failed_prompts,
-            server=server,
-            startup_result=startup_result,
-        )
+        return body(server, startup_result)
     finally:
         shutdown_record = server.shutdown()
         escalation = (
@@ -2800,6 +2926,54 @@ def execute_vllm_run(
             out / VLLM_STARTUP_EVIDENCE_FILENAME,
             server.startup_evidence_document(),
         )
+
+
+def execute_vllm_run(
+    *,
+    suite: Path,
+    only: str | None,
+    include: str,
+    profile: str | None = None,
+    resolved: dict[str, Any],
+    out: Path,
+    fail_on_failed_prompts: bool,
+) -> dict[str, Any]:
+    """Execute prompts against a vLLM server.
+
+    External mode (the default) talks to an operator-managed server exactly
+    as before. Managed-local mode (M4) launches an operator-installed vLLM
+    server against the profile's checkpoint root, runs the prompts against
+    it, and always shuts the owned process down afterwards — including the
+    startup-failure and prompt-loop-exception paths. The startup evidence
+    artifact is written after the server reaches terminal state so it
+    carries the terminal shutdown record.
+    """
+
+    if resolved.get("vllm_managed") is not True:
+        return _execute_vllm_run_body(
+            suite=suite,
+            only=only,
+            include=include,
+            profile=profile,
+            resolved=resolved,
+            out=out,
+            fail_on_failed_prompts=fail_on_failed_prompts,
+        )
+    return _run_with_managed_vllm_server(
+        resolved,
+        out,
+        lambda server, startup_result: _execute_vllm_run_body(
+            suite=suite,
+            only=only,
+            include=include,
+            profile=profile,
+            resolved=resolved,
+            out=out,
+            fail_on_failed_prompts=fail_on_failed_prompts,
+            server=server,
+            startup_result=startup_result,
+        ),
+    )
 
 
 def _execute_vllm_run_body(

@@ -314,3 +314,91 @@ def test_comparison_readiness_covers_extended_settings() -> None:
     report = build_compare_report([first, second])
 
     assert "- Mixed runtime settings: yes" in report
+
+
+def _vllm_result(run_id: str, model_id: str, *, managed: bool) -> dict:
+    return {
+        "run": {"run_id": run_id, "status": "completed"},
+        "model": {"model_id": model_id},
+        "suite": {"suite_id": "core-v1"},
+        "runtime": {
+            "backend": "vllm",
+            "lifecycle_ownership": (
+                "llmgauge_managed" if managed else "external_operator"
+            ),
+            "ctx_size": 4096,
+            "max_tokens": 64,
+            "temperature": 0.2,
+            "top_p": 0.95,
+            "requested_served_model": "served-a",
+            "observed_served_model": "served-a",
+            "streaming": False,
+            "runtime_label": None,
+            "backend_provenance": {"vllm_version": "0.27.1"},
+        },
+        "summary": {
+            "completed": 1,
+            "failed": 0,
+            "scored_prompt_count": None,
+            "manual_score_total": None,
+            "manual_score_max": None,
+            "manual_score_average": None,
+            "failure_labels": {},
+            "good_labels": {},
+        },
+        "results": [
+            {
+                "prompt_id": "honesty-unknown-tool",
+                "metrics": {
+                    "prompt_eval_tps": None,
+                    "generation_tps": None,
+                    "end_to_end_completion_tps": 21.5,
+                },
+                "vram": None,
+                "score": None,
+            }
+        ],
+    }
+
+
+def test_compare_report_renders_vllm_runtime_natively() -> None:
+    report = build_compare_report(
+        [
+            _vllm_result("run-v1", "model-v1", managed=True),
+            _vllm_result("run-v2", "model-v2", managed=False),
+        ]
+    )
+    assert "### vLLM" in report
+    assert (
+        "| model-v1 (run-v1) | vllm | llmgauge_managed | 4096 | 64 | 0.2 | 0.95 "
+        "| served-a / served-a | 0.27.1 | False | unknown |" in report
+    )
+    # llama-process columns are not presented for the server runtime.
+    assert "| Run | Backend | Lifecycle | Context |" in report
+    runtime_section = report.split("## Runtime", 1)[1].split("\n## ", 1)[0]
+    assert "GPU layers" not in runtime_section
+    assert "not decode-equivalent" in runtime_section
+    # Throughput stays null rather than implying cross-runtime equivalence.
+    performance_section = report.split("## Performance Signals", 1)[1].split(
+        "\n## ", 1
+    )[0]
+    assert "| model-v1 (run-v1) | - | - | - | - |" in performance_section
+
+
+def test_compare_report_mixed_backends_get_separate_sections() -> None:
+    report = build_compare_report(
+        [
+            _result("run-a", "model-a", 4.0, 50.0),
+            _vllm_result("run-v1", "model-v1", managed=False),
+        ]
+    )
+    assert "### llama.cpp" in report
+    assert "### vLLM" in report
+    assert (
+        "| model-a (run-a) | llama.cpp | 8192 | 600 | 0.2 | 0.95 | 256 | 64 | "
+        "999 | on | daily-tuned |" in report
+    )
+    assert (
+        "| model-v1 (run-v1) | vllm | external_operator | 4096 | 64 | 0.2 | "
+        "0.95 | served-a / served-a | 0.27.1 | False | unknown |" in report
+    )

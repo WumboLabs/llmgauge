@@ -17,24 +17,33 @@ from llmgauge.core.run_fingerprint import (
 )
 
 
-def test_reject_unsupported_vllm_command_allows_llama() -> None:
-    run_helpers.reject_unsupported_vllm_command(
+def test_require_runtime_capability_allows_admitted_workflows() -> None:
+    run_helpers.require_runtime_capability(
         {"backend": "llama.cpp"},
-        command="run-batch",
+        capability="fit_ladder",
+        command="fit-ladder",
     )
-
-
-def test_reject_unsupported_vllm_command_blocks_vllm() -> None:
-    with pytest.raises(typer.BadParameter) as exc:
-        run_helpers.reject_unsupported_vllm_command(
+    for capability in ("run_batch", "context_ladder", "multi_turn"):
+        run_helpers.require_runtime_capability(
             {"backend": "vllm"},
-            command="run-batch",
+            capability=capability,
+            command="run",
         )
-    assert "does not support backend=vllm" in str(exc.value)
-    assert "llmgauge run" in str(exc.value)
 
 
-def test_batch_path_rejects_vllm_before_execute(monkeypatch, tmp_path: Path) -> None:
+def test_require_runtime_capability_defers_vllm_fit_ladder() -> None:
+    with pytest.raises(typer.BadParameter) as exc:
+        run_helpers.require_runtime_capability(
+            {"backend": "vllm"},
+            capability="fit_ladder",
+            command="fit-ladder",
+        )
+    message = str(exc.value)
+    assert "fit-ladder is deferred for backend=vllm with reason" in message
+    assert "llmgauge run" in message
+
+
+def test_batch_path_executes_vllm_children(monkeypatch, tmp_path: Path) -> None:
     calls: list[str] = []
 
     def fake_resolve(**kwargs: Any) -> dict[str, Any]:
@@ -48,7 +57,11 @@ def test_batch_path_rejects_vllm_before_execute(monkeypatch, tmp_path: Path) -> 
 
     def fake_execute(**kwargs: Any) -> dict[str, Any]:
         calls.append("execute")
-        raise AssertionError("execute_run must not be called for vLLM batch")
+        return {
+            "model": {"model_id": "m"},
+            "run": {"status": "completed"},
+            "summary": {"completed": 1, "failed": 0},
+        }
 
     monkeypatch.setattr(run_helpers, "resolve_run_options", fake_resolve)
     monkeypatch.setattr(run_helpers, "execute_run", fake_execute)
@@ -99,21 +112,21 @@ def test_batch_path_rejects_vllm_before_execute(monkeypatch, tmp_path: Path) -> 
 
     monkeypatch.setattr(batch_mod, "build_batch_summary", fake_summary)
 
-    # run_batch catches exceptions per model; ensure vllm rejection is recorded
-    # and execute never runs.
+    # vLLM children now flow through execute_run sequentially; a completed
+    # child means the batch exits without the former rejection failure.
     out = tmp_path / "batch-out"
-    with pytest.raises(typer.Exit):
-        batch_mod.run_batch(
-            manifest=tmp_path / "manifest.yaml",
-            config_path=tmp_path / "cfg.yaml",
-            model_profiles_path=tmp_path / "mp.yaml",
-            out=out,
-        )
-    assert "resolve" in calls
-    assert "execute" not in calls
+    batch_mod.run_batch(
+        manifest=tmp_path / "manifest.yaml",
+        config_path=tmp_path / "cfg.yaml",
+        model_profiles_path=tmp_path / "mp.yaml",
+        out=out,
+    )
+    assert calls == ["resolve", "execute"]
 
 
-def test_ladder_rejects_vllm_before_execute(monkeypatch, tmp_path: Path) -> None:
+def test_ladder_fails_closed_for_external_vllm_context(
+    monkeypatch, tmp_path: Path
+) -> None:
     calls: list[str] = []
 
     def fake_resolve(**kwargs: Any) -> dict[str, Any]:
@@ -135,6 +148,8 @@ def test_ladder_rejects_vllm_before_execute(monkeypatch, tmp_path: Path) -> None
             "reasoning_mode": "off",
             "served_model": "m",
             "vllm_endpoint": "http://127.0.0.1:9",
+            "vllm_managed": False,
+            "vllm_launch": {"max_model_len": None},
         }
 
     def fake_execute(**kwargs: Any) -> dict[str, Any]:
@@ -192,8 +207,39 @@ def test_ladder_rejects_vllm_before_execute(monkeypatch, tmp_path: Path) -> None
             run_name=None,
             dry_run=True,
         )
-    assert "does not support backend=vllm" in str(exc.value)
+    assert "cannot establish each rung's requested context" in str(exc.value)
+    assert "--vllm-managed" in str(exc.value)
     assert "execute" not in calls
+
+
+def test_managed_ladder_rung_sets_max_model_len() -> None:
+    def fresh() -> dict:
+        return {
+            "backend": "vllm",
+            "vllm_managed": True,
+            "vllm_launch": {"max_model_len": None},
+        }
+
+    for ctx_size in (1024, 2048):
+        resolved = fresh()
+        run_helpers.validate_vllm_ladder_contexts(resolved, contexts=[1024, 2048])
+        run_helpers.apply_vllm_ladder_context(resolved, ctx_size=ctx_size)
+        assert resolved["vllm_launch"]["max_model_len"] == ctx_size
+
+
+def test_managed_ladder_pinned_context_mismatch_fails_closed() -> None:
+    resolved = {
+        "backend": "vllm",
+        "vllm_managed": True,
+        "vllm_launch": {"max_model_len": 4096},
+    }
+    with pytest.raises(typer.BadParameter) as exc:
+        run_helpers.validate_vllm_ladder_contexts(resolved, contexts=[1024, 4096])
+    assert "pins vllm_max_model_len" in str(exc.value)
+    # A ladder entirely at the pinned value is admissible.
+    run_helpers.validate_vllm_ladder_contexts(resolved, contexts=[4096])
+    run_helpers.apply_vllm_ladder_context(resolved, ctx_size=4096)
+    assert resolved["vllm_launch"]["max_model_len"] == 4096
 
 
 def test_resolve_contained_valid_relative(tmp_path: Path) -> None:
@@ -600,3 +646,85 @@ def test_gate_checkpoint_directory_does_not_fall_through_to_llama_cli(
         raise AssertionError(
             f"unexpected llama.cpp resolution: {resolved['model_path']}"
         )
+
+
+def test_managed_ladder_executes_rungs_with_launch_context(
+    monkeypatch, tmp_path: Path
+) -> None:
+    captured: list[object] = []
+
+    def fake_resolve(**kwargs: Any) -> dict[str, Any]:
+        return {
+            "backend": "vllm",
+            "model_id": "m",
+            "model_path": None,
+            "llama_cli": None,
+            "ctx": kwargs.get("ctx") or 1024,
+            "batch": 256,
+            "ubatch": 64,
+            "gpu_layers": 999,
+            "max_tokens": 16,
+            "temp": 0.2,
+            "top_p": 0.95,
+            "flash_attn": "auto",
+            "runtime_label": None,
+            "reasoning_mode": "off",
+            "served_model": "m",
+            "vllm_endpoint": "http://127.0.0.1:9",
+            "vllm_managed": True,
+            "vllm_launch": {"max_model_len": None},
+        }
+
+    def fake_execute(**kwargs: Any) -> dict[str, Any]:
+        captured.append(kwargs["resolved"]["vllm_launch"]["max_model_len"])
+        return {
+            "run": {"status": "completed"},
+            "summary": {"completed": 1, "failed": 0},
+        }
+
+    monkeypatch.setattr(run_helpers, "resolve_run_options", fake_resolve)
+    monkeypatch.setattr(run_helpers, "execute_run", fake_execute)
+
+    from llmgauge.commands import ladders as ladders_mod
+
+    monkeypatch.setattr(ladders_mod, "resolve_suite_path", lambda p: tmp_path)
+    monkeypatch.setattr(
+        ladders_mod,
+        "load_suite",
+        lambda p: {"suite_id": "core-v1", "suite_version": "1", "prompts": []},
+    )
+    monkeypatch.setattr(
+        ladders_mod,
+        "prepare_result_dir",
+        lambda p: p.mkdir(parents=True, exist_ok=True),
+    )
+
+    ladders_mod.run_ladder(
+        suite=tmp_path,
+        only=None,
+        include="all",
+        model_id="m",
+        model_profile=None,
+        config_path=None,
+        model_profiles_path=None,
+        model_path=None,
+        llama_cli=None,
+        ctx_ladder="1024,2048",
+        max_tokens=None,
+        temp=None,
+        top_p=None,
+        batch=None,
+        ubatch=None,
+        gpu_layers=None,
+        flash_attn=None,
+        runtime_label=None,
+        reasoning_mode=None,
+        allow_extreme_context=False,
+        out=tmp_path / "ladder-out",
+        auto_name=False,
+        runs_root=tmp_path / "results",
+        run_name=None,
+        dry_run=False,
+    )
+    # Each managed rung launches its own server at the rung context.
+    assert captured == [1024, 2048]

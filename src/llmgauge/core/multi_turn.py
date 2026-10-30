@@ -315,7 +315,37 @@ class ConversationOutcome:
     failed_attempts: int
 
 
-ModelInvoker = Callable[[str, float], ModelInvocationResult]
+ModelInvoker = Callable[[str, float, list[dict[str, str]]], ModelInvocationResult]
+
+
+def chat_messages_from_visible(
+    messages: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """Project the engine's visible messages onto ordered chat roles.
+
+    User and assistant turns keep their roles. Supplied feedback stays
+    inert text delivered under the user role with the same explicit marker
+    ``render_visible_messages`` uses; the projection never reassigns
+    feedback to the assistant role or reorders the conversation.
+    """
+    projected: list[dict[str, str]] = []
+    for message in messages:
+        role = message["role"]
+        if role == "feedback":
+            projected.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"[SUPPLIED INERT FEEDBACK {message['feedback_id']}]\n"
+                        f"{message['content']}"
+                    ),
+                }
+            )
+        elif role in ("user", "assistant", "system"):
+            projected.append({"role": role, "content": message["content"]})
+        else:
+            raise TranscriptDefinitionError(f"unknown visible message role: {role}")
+    return projected
 
 
 def _require_id(value: str, label: str) -> None:
@@ -572,7 +602,11 @@ def execute_native_conversation(
                 f"transcript/source/turns/{turn_id}/{attempt_id}.input.txt",
                 rendered,
             )
-            invocation = invoke(rendered, limits.per_turn_timeout_seconds)
+            invocation = invoke(
+                rendered,
+                limits.per_turn_timeout_seconds,
+                list(messages),
+            )
             raw_output = _source_artifact(
                 result_dir,
                 f"transcript/source/turns/{turn_id}/{attempt_id}.output.txt",

@@ -131,8 +131,9 @@ def fit_ladder(
         runtime_label=runtime_label,
         reasoning_mode=reasoning_mode,
     )
-    run_helpers.reject_unsupported_vllm_command(
+    run_helpers.require_runtime_capability(
         base_resolved,
+        capability="fit_ladder",
         command="fit-ladder",
     )
 
@@ -404,10 +405,12 @@ def run_ladder(
             runtime_label=runtime_label,
             reasoning_mode=reasoning_mode,
         )
-        run_helpers.reject_unsupported_vllm_command(
+        run_helpers.require_runtime_capability(
             resolved,
+            capability="context_ladder",
             command="run-ladder",
         )
+        run_helpers.validate_vllm_ladder_contexts(resolved, contexts=contexts)
         run_helpers.print_ladder_preflight(
             suite=resolved_suite,
             loaded_suite=loaded_suite,
@@ -461,10 +464,12 @@ def run_ladder(
                 runtime_label=runtime_label,
                 reasoning_mode=reasoning_mode,
             )
-            run_helpers.reject_unsupported_vllm_command(
+            run_helpers.require_runtime_capability(
                 resolved,
+                capability="context_ladder",
                 command="run-ladder",
             )
+            run_helpers.apply_vllm_ladder_context(resolved, ctx_size=ctx_size)
 
             result = run_helpers.execute_run(
                 suite=suite,

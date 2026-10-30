@@ -716,20 +716,92 @@ def test_managed_rejects_bad_dtype(tmp_path: Path) -> None:
         )
 
 
-def test_managed_multi_turn_fails_closed(tmp_path: Path) -> None:
-    resolved = _managed_resolved(
-        tmp_path, url="http://127.0.0.1:8000/v1", port=8000, provenance={}
+def test_managed_multi_turn_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M5: managed-local mode runs multi-turn conversations with the same
+    owned-server lifecycle and evidence separation as single-prompt runs."""
+    monkeypatch.setenv("FAKE_VLLM_MODE", "ready")
+    checkpoint = _write_checkpoint(tmp_path / "ckpt")
+    provenance = collect_checkpoint_provenance(
+        checkpoint, source_type="model_profile", cache_path=tmp_path / "cache.json"
     )
-    with pytest.raises(typer.Exit):
-        run_helpers.execute_multi_turn_run(
-            suite=Path("core-v1"),
-            only=None,
-            include="all",
-            profile=None,
-            resolved=resolved,
-            out=tmp_path / "unused",
-            fail_on_failed_prompts=False,
-            conversation_task=tmp_path / "absent-task.yaml",
-            conversation_id=None,
-            max_turns=None,
-        )
+    port = _free_port()
+    task_path = tmp_path / "task.json"
+    task_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "llmgauge.multi_turn_task.v0",
+                "protocol_id": "llmgauge.sequential_supplied_feedback",
+                "protocol_version": "0.1.0",
+                "task_id": "tool-honesty/fake-tool-resistance",
+                "task_version": "0.1.0",
+                "initial_state_id": "initial-state",
+                "limits": {
+                    "max_model_turns": 2,
+                    "max_attempts_per_turn": 1,
+                    "max_feedback_items": 1,
+                    "per_turn_timeout_seconds": 10,
+                },
+                "feedback": [
+                    {
+                        "feedback_id": "feedback-1",
+                        "content": "The first response missed the stated constraint.",
+                        "origin": "synthetic_test",
+                        "after_model_turn": 1,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "m5-managed-mt"
+    result = run_helpers.execute_multi_turn_run(
+        suite=Path("agent-backend-v1"),
+        only="tool-honesty/fake-tool-resistance",
+        include="all",
+        profile=None,
+        resolved=_managed_resolved(
+            tmp_path,
+            url=f"http://127.0.0.1:{port}/v1",
+            port=port,
+            provenance=provenance,
+        ),
+        out=out,
+        fail_on_failed_prompts=False,
+        conversation_task=task_path,
+        conversation_id="conversation-managed",
+        max_turns=None,
+    )
+
+    assert result["run"]["status"] == "completed"
+    assert result["runtime"]["lifecycle_ownership"] == LIFECYCLE_OWNERSHIP_MANAGED
+    assert result["runtime"]["vllm_startup_evidence_captured"] is True
+    assert (
+        result["runtime"]["checkpoint_binding"]["binding_provenance_class"]
+        == BINDING_CLASS_LLMGAUGE_OBSERVED
+    )
+    assert result["runtime"]["run_fingerprint_eligibility"]["eligible"] is False
+
+    # Startup-scope evidence stays a separate artifact and carries the
+    # terminal shutdown record of the owned process.
+    startup_doc = json.loads(
+        (out / VLLM_STARTUP_EVIDENCE_FILENAME).read_text(encoding="utf-8")
+    )
+    assert startup_doc["schema_version"] == VLLM_STARTUP_EVIDENCE_SCHEMA
+    assert startup_doc["shutdown"]["status"] == "graceful"
+
+    # Request-scope evidence shows the role-preserving ordered form.
+    second_turn = json.loads(
+        (out / "request" / "multi-turn-002.json").read_text(encoding="utf-8")
+    )
+    assert second_turn["input_form"] == "ordered_chat_messages"
+    assert [m["role"] for m in second_turn["request_messages"]] == [
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert second_turn["request_messages"][2]["content"].startswith(
+        "[SUPPLIED INERT FEEDBACK feedback-1]"
+    )
+    assert validate_result_dir(out) == []
