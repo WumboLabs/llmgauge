@@ -153,6 +153,37 @@
   parity. Public export redacts the startup artifact's absolute paths,
   executable hash, and bound listen host/port.
 
+- vLLM workflow parity (M5): blanket `backend=vllm` command rejection is
+  replaced by a closed internal capability registry
+  (`core/runtime_capabilities.py`) with honest fail-closed statements.
+  `run-batch` now executes vLLM profiles sequentially with per-child result
+  directories and per-child failure isolation. The context ladder
+  (`run-ladder`) admits vLLM in managed-local mode — each rung launches its
+  own owned server with `--max-model-len` set to the rung, and a
+  profile-pinned `vllm_max_model_len` conflicting with any rung fails closed
+  before any server starts — and fails closed in external mode, where a
+  client-side context setting would be a false disclosure of a context the
+  operator-owned server never established. Multi-turn conversation runs
+  against vLLM now deliver the engine's visible messages as an ordered
+  role-labeled chat-completions `messages` list
+  (`input_form: ordered_chat_messages` in per-request evidence): user and
+  assistant turns keep their roles, and supplied feedback is delivered as
+  user text explicitly marked `[SUPPLIED INERT FEEDBACK <id>]`, never
+  re-rolled into the assistant role. Multi-turn runs against managed-local
+  servers are supported through the same M4 owned lifecycle, startup-scope
+  `vllm-startup-evidence.json` artifact, `llmgauge_observed` binding class,
+  and fingerprint-ineligibility reason; external-mode multi-turn result
+  shapes are byte-identical. Comparison reports render Runtime sections per
+  adapter: llama-only comparisons keep their historical table exactly, and
+  vLLM rows use server-native fields (lifecycle ownership, requested and
+  observed served model, observed vLLM version, streaming) with
+  generation/prompt-eval throughput left null rather than implied. The fit
+  ladder for vLLM is recorded as `DEFERRED_WITH_REASON`: llama.cpp's
+  direct-process fallback surface does not exist for a server runtime, and
+  the vLLM server-fit design requires separate acceptance. No fingerprint
+  payload version changed; no concurrency, remote endpoints, or new
+  dependencies were introduced.
+
 ## v0.78.0 - 2026-09-02
 
 LLMGauge v0.78 is the Area 4 evidence-integrity and qualification hardening

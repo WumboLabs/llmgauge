@@ -186,6 +186,22 @@ managed-local server lifecycle.
   fingerprint-ineligible under the frozen v7/v8 payload with the precise
   reason recorded (a managed payload version is a deferred human
   decision).
+- vLLM workflow parity (M5): a closed internal capability registry
+  (`core/runtime_capabilities.py`) replaces the blanket command rejection.
+  `run-batch` executes vLLM profiles sequentially with per-child result
+  directories and failure isolation. The context ladder admits vLLM in
+  managed mode (each rung launches its own owned server with
+  `--max-model-len` set to the rung; a conflicting profile-pinned value
+  fails closed) and fails closed in external mode, where a client-side
+  context would be a false disclosure. Multi-turn conversation runs deliver
+  the engine's visible messages as ordered role-labeled chat messages
+  (`input_form: ordered_chat_messages`); supplied feedback stays marked
+  inert user text, never an assistant turn; managed servers run multi-turn
+  conversations through the same owned lifecycle and evidence separation.
+  Comparison reports render Runtime sections per adapter (llama-only
+  output unchanged; vLLM rows use server-native fields). `fit-ladder` for
+  vLLM is `DEFERRED_WITH_REASON`: the server fit surface needs its own
+  accepted design.
 - Area 4 runtime-neutral TTFT for streaming evidence mode:
   `llmgauge.metric.v1.time_to_first_token` measured from the same request
   start boundary to the first backend-generated token ID exposed in an
@@ -210,9 +226,12 @@ preserved in the changelog. Durable claim boundaries live in
 ### Active limitations
 
 - No remote, authentication, or concurrency support. The managed-local
-  lifecycle (M4) is single-server and single-prompt-run only: multi-turn
-  against a managed server fails closed (parity is M5), and managed runs
-  are not yet fingerprint-eligible. Streaming is an explicit opt-in
+  lifecycle (M4, parity completed by M5) is single-server: each run or
+  ladder rung launches and terminates one owned server; multi-turn runs
+  against a managed server are supported since M5, and managed runs are
+  not yet fingerprint-eligible. The vLLM context ladder requires managed
+  mode (external-mode rungs fail closed); the vLLM fit ladder is
+  `DEFERRED_WITH_REASON`. Streaming is an explicit opt-in
   evidence mode, never the default.
 - vLLM request-window peak VRAM is captured via a bounded concurrent NVIDIA
   telemetry sampler; the value is absolute device-used memory, not server or
@@ -1274,8 +1293,13 @@ is recorded in `runtime.run_fingerprint_eligibility`, and a managed
 fingerprint payload version remains an open human decision recorded as a
 separate future first-class-runtime acceptance requirement. The
 external-server mode and its `operator_declared` evidence shape are
-unchanged. **M5 — vLLM workflow parity is the next accepted vLLM-block
-milestone** after M4 integration.
+unchanged. **M5 — vLLM workflow parity is implemented on
+`feat/vllm-workflow-parity`** (awaiting human integration): capability-gated
+run-batch and context ladder, role-preserving multi-turn messages including
+managed-local servers, adapter-aware comparison rendering, and the
+fit-ladder `DEFERRED_WITH_REASON` disposition. The next accepted vLLM-block
+milestone selection (M6 shared transport + SGLang, or the deferred vLLM
+server-fit design) remains a human decision.
 
 EXL support is a real product target with two distinct lanes: **EXL3 /
 ExLlamaV3 is the strategic current path** (principal runtime family, full

@@ -705,6 +705,18 @@ mergeable; none may weaken §12's protected semantics.
 
 ### M5 — vLLM workflow parity
 
+- **Status:** Implemented on `feat/vllm-workflow-parity` (2026-10-29,
+  awaiting human integration): the closed capability registry
+  (`core/runtime_capabilities.py`) replaces the blanket rejection;
+  `run-batch` and the context ladder admit vLLM (managed rungs launch
+  per-rung owned servers with `--max-model-len`; external-mode rungs fail
+  closed because client-side context would be a false disclosure);
+  multi-turn delivers ordered role-labeled chat messages
+  (`input_form: ordered_chat_messages`) including managed-local servers
+  through the shared M4 owned lifecycle; comparison Runtime sections render
+  per adapter with llama-only output byte-identical; fit-ladder for vLLM is
+  recorded as `DEFERRED_WITH_REASON` with its design note in the CLI error
+  and `VLLM_RUNTIME_CONTRACT.md`.
 - **Goal:** capability-gated `run-batch` and context ladder for vLLM;
   role-preserving multi-turn messages; adapter-aware report/comparison
   rendering (§7.2); fit-ladder disposition recorded as
@@ -849,6 +861,14 @@ have accepted contracts; the model-identity generalization does not.
 > version is a separate human decision). The selected next vLLM-block
 > milestone is M5 — vLLM workflow parity (§13 M5), which also absorbs
 > managed-mode multi-turn parity.
+
+> Update (2026-10-29): **M5 — vLLM workflow parity (§13 M5) is implemented
+> on `feat/vllm-workflow-parity`** (awaiting human integration): capability
+> registry, vLLM run-batch and context ladder, role-preserving multi-turn
+> messages including managed-local servers, adapter-aware comparison
+> rendering, and the fit-ladder `DEFERRED_WITH_REASON` disposition. The
+> frozen v7/v8 fingerprint payloads remain unchanged; managed runs
+> (single-prompt and multi-turn) keep the recorded ineligibility reason.
 
 ## 15. Consequences
 

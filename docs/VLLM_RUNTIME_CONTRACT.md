@@ -251,9 +251,53 @@ milestone: payload v7 encodes the external-operator server lifecycle, and
 managed-lifecycle fingerprint identity requires a human decision on a new
 payload version. The result records the precise reason in
 `runtime.run_fingerprint_eligibility` instead of silently changing a frozen
-payload version. Multi-turn conversation runs against a managed server fail
-closed (workflow parity is deferred); external-mode multi-turn behavior is
-unchanged.
+payload version. Multi-turn conversation runs against a managed server are
+supported since M5 through the same owned-server lifecycle; the M4 milestone
+itself shipped single-prompt runs only.
+
+## Workflow parity (M5)
+
+Workflow admission is a closed internal capability registry
+(`core/runtime_capabilities.py`), not a per-command allowlist. The blanket
+`backend=vllm` rejection in batch and ladder commands is replaced by a
+capability query with honest fail-closed statements.
+
+- `run-batch` admits vLLM profiles: children execute sequentially through the
+  same run path with per-child result directories and per-child failure
+  isolation; a failed child never aborts the batch and never touches another
+  child's artifacts.
+- `run-ladder` (context ladder) admits vLLM only where the rung context can
+  actually be established. In managed mode each rung launches its own owned
+  server with `--max-model-len` set to the rung; a profile-pinned
+  `vllm_max_model_len` that conflicts with any rung fails closed instead of
+  recording a context the server never established. In external mode the
+  ladder fails closed with the capability statement: an operator-owned
+  server's context is not reconfigurable from the client, and a client-side
+  setting would be a false disclosure.
+- `fit-ladder` for vLLM is recorded as `DEFERRED_WITH_REASON`: llama.cpp's
+  fit ladder falls back across direct-process settings (context, batch,
+  ubatch, GPU layers); the vLLM fit surface is admission viability plus
+  bounded launch configuration and needs its own separately accepted
+  server-fit design. The CLI error states the reason.
+- Multi-turn conversation runs deliver the engine's visible messages as an
+  ordered role-labeled chat-completions `messages` list
+  (`input_form: ordered_chat_messages` in per-request evidence). User and
+  assistant turns keep their roles; supplied feedback is delivered as user
+  text explicitly marked `[SUPPLIED INERT FEEDBACK <id>]` and is never
+  re-rolled into the assistant role. The flattened single-prompt rendering
+  remains only the human-readable source artifact. Managed multi-turn runs
+  share the M4 owned-server lifecycle, startup-scope evidence artifact,
+  `llmgauge_observed` binding class, and fingerprint ineligibility reason;
+  external multi-turn result shapes are byte-identical.
+- Comparison reports render runtime sections per adapter: llama-only
+  comparisons keep their historical table exactly; vLLM rows use
+  server-native fields (lifecycle ownership, requested/observed served
+  model, observed vLLM version, streaming) instead of llama-process columns,
+  with generation/prompt-eval throughput left null rather than implied.
+
+No concurrency, no remote endpoints, and no change to the frozen fingerprint
+payloads; managed runs (single-prompt and multi-turn) remain
+fingerprint-ineligible with the recorded reason.
 
 ## Directory-model provenance
 

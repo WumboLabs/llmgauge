@@ -735,6 +735,16 @@ Primary files:
 Bounded per-request evidence for non-streaming chat-completions. Does not store
 full response bodies, arbitrary headers, or raw endpoint URLs.
 
+The `input_form` field records which wire form was transmitted:
+`"chat_messages"` for the single-prompt form (system/user messages built from
+`system_text`/`user_text`) and, since M5 workflow parity,
+`"ordered_chat_messages"` for multi-turn runs, where `request_messages`
+preserves the ordered role-labeled conversation (supplied feedback delivered
+as user text explicitly marked `[SUPPLIED INERT FEEDBACK <id>]`;
+`system_text`/`user_text` are null for this form). Both forms stay within the
+same `llmgauge.vllm_request_evidence.v0` schema; previously valid artifacts
+remain valid.
+
 Optional additive fields when present:
 
     system_fingerprint
