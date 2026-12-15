@@ -172,9 +172,12 @@
   re-rolled into the assistant role. Multi-turn runs against managed-local
   servers are supported through the same M4 owned lifecycle, startup-scope
   `vllm-startup-evidence.json` artifact, `llmgauge_observed` binding class,
-  and fingerprint-ineligibility reason; external-mode multi-turn result
-  shapes are byte-identical. Comparison reports render Runtime sections per
-  adapter: llama-only comparisons keep their historical table exactly, and
+  and fingerprint-ineligibility reason. External multi-turn requests now
+  send ordered messages with their roles intact and record
+  `input_form: ordered_chat_messages`. The legacy single-prompt request
+  and unrelated external evidence fields are unchanged. Comparison reports
+  render Runtime sections per adapter: llama-only comparisons keep their
+  historical table exactly, and
   vLLM rows use server-native fields (lifecycle ownership, requested and
   observed served model, observed vLLM version, streaming) with
   generation/prompt-eval throughput left null rather than implied. The fit

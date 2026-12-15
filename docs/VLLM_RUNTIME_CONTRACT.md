@@ -287,8 +287,11 @@ capability query with honest fail-closed statements.
   re-rolled into the assistant role. The flattened single-prompt rendering
   remains only the human-readable source artifact. Managed multi-turn runs
   share the M4 owned-server lifecycle, startup-scope evidence artifact,
-  `llmgauge_observed` binding class, and fingerprint ineligibility reason;
-  external multi-turn result shapes are byte-identical.
+  `llmgauge_observed` binding class, and fingerprint ineligibility reason.
+  External multi-turn requests send ordered role-labeled messages rather
+  than a flattened prompt, and request evidence records
+  `input_form: ordered_chat_messages`. The legacy single-prompt request
+  and unrelated external evidence fields are unchanged.
 - Comparison reports render runtime sections per adapter: llama-only
   comparisons keep their historical table exactly; vLLM rows use
   server-native fields (lifecycle ownership, requested/observed served
